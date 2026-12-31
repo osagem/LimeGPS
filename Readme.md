@@ -20,7 +20,7 @@ Options:
 
 ### GUI Launcher (macOS)
 
-A Tkinter GUI wrapper is included for macOS: `limegps_gui.py`. Launch it by double-clicking `启动 LimeGPS GUI.command`, or run:
+A Tkinter GUI wrapper is included for macOS: `limegps_gui.py`. Double-click `LimeGPS 控制台.app` to launch it as a regular desktop app (no Terminal window is opened), or run:
 
 ```
 $ python3 limegps_gui.py
@@ -30,6 +30,7 @@ Features:
 
 - Select the `LimeGPS` executable (the file name is validated) and a RINEX navigation file, with a built-in link to the NASA CDDIS broadcast ephemeris archive.
 - Enter latitude/longitude (with N/S and E/W selection) and altitude manually, or click **地图选点…** to pick a location on a map window.
+- Set a custom start time in local time (24-hour format, defaults to the current system time, with a **读取本地时间** button). The GUI reads the system time zone, converts local time to UTC and GPS time (using the RINEX `LEAP SECONDS` value), and emits either `-T` (rewrite ephemeris, works for any time, default), `-t` (strict ephemeris time, pre-validated against the navigation file TOC range) or no time argument.
 - Preview the generated command line and stream LimeGPS output in real time, with start/stop control.
 
 The map picker is displayed as a standalone native window via `map_window.swift` / `map_window.app` (WebKit), using the open-source Leaflet library (`map_assets/leaflet/`, BSD-2-Clause) with free OpenStreetMap and OpenTopoMap tiles (internet connection is required to load map tiles). If the native window bundle is unavailable, the GUI falls back to Chromium app mode or the default browser.
