@@ -18,6 +18,22 @@ Options:
   -I               Disable ionospheric delay for spacecraft scenario
 ```
 
+### GUI Launcher (macOS)
+
+A Tkinter GUI wrapper is included for macOS: `limegps_gui.py`. Launch it by double-clicking `启动 LimeGPS GUI.command`, or run:
+
+```
+$ python3 limegps_gui.py
+```
+
+Features:
+
+- Select the `LimeGPS` executable (the file name is validated) and a RINEX navigation file, with a built-in link to the NASA CDDIS broadcast ephemeris archive.
+- Enter latitude/longitude (with N/S and E/W selection) and altitude manually, or click **地图选点…** to pick a location on a map window.
+- Preview the generated command line and stream LimeGPS output in real time, with start/stop control.
+
+The map picker is displayed as a standalone native window via `map_window.swift` / `map_window.app` (WebKit), using the open-source Leaflet library (`map_assets/leaflet/`, BSD-2-Clause) with free OpenStreetMap and OpenTopoMap tiles (internet connection is required to load map tiles). If the native window bundle is unavailable, the GUI falls back to Chromium app mode or the default browser.
+
 ### Build on Windows with Visual Studio
 
 Follow the instructions at [Lime Suite wiki page](https://wiki.myriadrf.org/Lime_Suite) and install the Pothos SDR development environment.

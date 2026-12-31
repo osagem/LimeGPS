@@ -1,0 +1,14 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+
+# Local GUI settings (machine-specific paths)
+limegps_gui_config.json
+
+# Build artifacts and local data
+/LimeGPS
+/brdc*
+/2023/
