@@ -17,6 +17,7 @@ import mimetypes
 import os
 import pty
 import queue
+import re
 import secrets
 import shlex
 import signal
@@ -25,9 +26,16 @@ import sys
 import tempfile
 import threading
 import webbrowser
+from datetime import datetime, timedelta, timezone, tzinfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import parse_qs, urlparse
+
+try:  # Python 3.9+
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore[assignment,misc]
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -36,6 +44,26 @@ APP_TITLE = "LimeGPS 控制台"
 DOWNLOAD_URL = "https://cddis.nasa.gov/archive/gnss/data/daily/2026/brdc/"
 PROGRAM_NAME = "LimeGPS"
 MAX_DURATION_SEC = 86400
+
+GPS_EPOCH = datetime(1980, 1, 6, 0, 0, 0)  # GPS 时起点（1980-01-06 00:00:00）
+DEFAULT_LEAP_SECONDS = 18  # 星历文件未注明"LEAP SECONDS"时的回退值
+TIME_MODES = ("T", "t", "off")
+
+
+def system_is_dark() -> bool:
+    """判断 macOS 是否处于深色外观（决定提示文字配色）。"""
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(
+                ["defaults", "read", "-g", "AppleInterfaceStyle"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            return res.stdout.strip().lower() == "dark"
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return False
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "limegps_gui_config.json"
@@ -54,6 +82,7 @@ DEFAULTS = {
     "hgt": "100",
     "gain": "1.0",
     "duration": "",
+    "time_mode": "T",
 }
 
 
@@ -82,6 +111,236 @@ def _parse_float(raw: str, label: str) -> float:
     return value
 
 
+class NavMeta(NamedTuple):
+    """从 RINEX 导航文件提取的元数据（时标均为 GPS 时间）。"""
+
+    tocs: tuple[datetime, ...]
+    leap_seconds: int
+
+
+def _iana_zone_name() -> str | None:
+    """尝试取得系统时区的 IANA 名称（如 Asia/Shanghai）。"""
+    if ZoneInfo is None:
+        return None
+    candidates: list[str] = []
+    env = os.environ.get("TZ", "").strip().lstrip(":")
+    if env:
+        candidates.append(env)
+    for etc in ("/etc/localtime", "/etc/timezone"):
+        try:
+            if etc == "/etc/localtime":
+                real = os.path.realpath(etc)
+                if "/zoneinfo/" in real:
+                    candidates.append(real.split("/zoneinfo/", 1)[1])
+            else:
+                text = Path(etc).read_text(encoding="utf-8", errors="ignore").strip()
+                if text:
+                    candidates.append(text)
+        except OSError:
+            continue
+    for name in candidates:
+        if not name:
+            continue
+        try:
+            ZoneInfo(name)
+        except Exception:
+            continue
+        return name
+    return None
+
+
+def local_zone() -> tuple[tzinfo, str]:
+    """返回 (本地时区, 时区名称)；优先使用 IANA 名称，回退为缩写（如 CST）。"""
+    name = _iana_zone_name()
+    if name is not None and ZoneInfo is not None:
+        return ZoneInfo(name), name
+    fixed = datetime.now().astimezone().tzinfo
+    if fixed is None:
+        fixed = timezone.utc
+    return fixed, (fixed.tzname(None) or "本地时区")
+
+
+def format_utc_offset(offset: timedelta) -> str:
+    total = int(round(offset.total_seconds()))
+    sign = "+" if total >= 0 else "-"
+    total = abs(total)
+    hours, rem = divmod(total, 3600)
+    return f"UTC{sign}{hours:02d}:{rem // 60:02d}"
+
+
+def zone_offset_label(local_dt: datetime, tz: tzinfo) -> str:
+    """给定本地时刻在该时区下的 UTC 偏移标签（自动处理夏令时）。"""
+    offset = local_dt.replace(tzinfo=tz).utcoffset() or timedelta(0)
+    return format_utc_offset(offset)
+
+
+_LOCAL_TIME_FORMATS = (
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y/%m/%d %H:%M",
+    "%Y/%m/%d,%H:%M:%S",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%dT%H:%M",
+)
+
+
+def parse_local_time(text: str) -> datetime:
+    """解析 24 小时制的本地时间输入，返回不带时区的 datetime。"""
+    raw = " ".join(text.strip().replace("：", ":").split())
+    if not raw:
+        raise InputError("请填写本地时间，或点击“读取本地时间”。")
+    parsed: datetime | None = None
+    for fmt in _LOCAL_TIME_FORMATS:
+        try:
+            parsed = datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+        break
+    if parsed is None:
+        raise InputError(
+            "时间格式应为 YYYY-MM-DD HH:MM:SS（24 小时制），例如 2026-12-31 20:30:00。"
+        )
+    if parsed.year <= 1980:
+        raise InputError("LimeGPS 要求起始时间晚于 1980 年。")
+    return parsed
+
+
+def local_to_gps(
+    local_dt: datetime, tz: tzinfo, leap_seconds: int
+) -> tuple[datetime, datetime]:
+    """本地时间 → (UTC, GPS 时间)；二者均为不带时区的 datetime。"""
+    utc_dt = (
+        local_dt.replace(tzinfo=tz).astimezone(timezone.utc).replace(tzinfo=None)
+    )
+    return utc_dt, utc_dt + timedelta(seconds=leap_seconds)
+
+
+_RINEX2_EPOCH_RE = re.compile(
+    r"^\s{0,2}(\d{1,2})\s+(\d{2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\.\d+"
+)
+_RINEX3_EPOCH_RE = re.compile(
+    r"^[A-Z]\d{2}\s+(\d{4})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})(?:\.\d+)?"
+)
+_NAV_CACHE: dict[tuple[str, int, int], NavMeta | None] = {}
+
+
+def _safe_datetime(*parts: int) -> datetime | None:
+    try:
+        return datetime(*parts)
+    except ValueError:
+        return None
+
+
+def read_nav_meta(nav_path: str) -> NavMeta | None:
+    """读取 RINEX 导航文件的 TOC 列表与闰秒数；无法解析时返回 None。"""
+    if not nav_path.strip():
+        return None
+    path = Path(os.path.abspath(os.path.expanduser(nav_path.strip())))
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not path.is_file() or path.name.lower().endswith(".gz"):
+        return None
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    if key in _NAV_CACHE:
+        return _NAV_CACHE[key]
+
+    tocs: set[datetime] = set()
+    leap = DEFAULT_LEAP_SECONDS
+    in_header = True
+    meta: NavMeta | None = None
+    try:
+        with path.open("r", encoding="ascii", errors="ignore") as fh:
+            for line in fh:
+                if in_header:
+                    if "LEAP SECONDS" in line:
+                        first = line[:60].split()
+                        if first and first[0].isdigit():
+                            leap = int(first[0])
+                    elif "END OF HEADER" in line:
+                        in_header = False
+                    continue
+                m3 = _RINEX3_EPOCH_RE.match(line)
+                if m3 is not None and len(line) > 22 and any(
+                    c in line[20:] for c in ".DdEe"
+                ):
+                    y, mo, dd, hh, mi, ss = (int(g) for g in m3.groups())
+                    dt = _safe_datetime(y, mo, dd, hh, mi, ss)
+                    if dt is not None:
+                        tocs.add(dt)
+                    continue
+                m2 = _RINEX2_EPOCH_RE.match(line)
+                if m2 is not None and any(c in line[22:] for c in "DdEe"):
+                    _prn, yy, mo, dd, hh, mi, ss = (int(g) for g in m2.groups())
+                    dt = _safe_datetime(yy + 2000 if yy < 80 else yy + 1900,
+                                        mo, dd, hh, mi, ss)
+                    if dt is not None:
+                        tocs.add(dt)
+    except OSError:
+        return None
+    if tocs:
+        meta = NavMeta(tuple(sorted(tocs)), leap)
+    if len(_NAV_CACHE) >= 8:
+        _NAV_CACHE.clear()
+    _NAV_CACHE[key] = meta
+    return meta
+
+
+def _format_toc_range(tmin: datetime, tmax: datetime) -> str:
+    def stamp(dt: datetime, with_date: bool = True) -> str:
+        fmt = "%Y-%m-%d %H:%M" if with_date else "%H:%M"
+        return dt.strftime(fmt) + ("" if dt.second == 0 else f":{dt.second:02d}")
+
+    if tmin.date() == tmax.date():
+        return f"{stamp(tmin)}–{stamp(tmax, with_date=False)}（GPS 时）"
+    return f"{stamp(tmin)} – {stamp(tmax)}（GPS 时）"
+
+
+def check_gps_time(
+    meta: NavMeta | None, gps_dt: datetime, flag: str
+) -> tuple[bool, str]:
+    """预校验起始时间在 LimeGPS 中是否可用，返回 (是否可用, 说明)。"""
+    if meta is None or not meta.tocs:
+        return True, "未解析到该星历的 TOC，是否可用将由 LimeGPS 启动时判断。"
+    tmin, tmax = meta.tocs[0], meta.tocs[-1]
+    rng = _format_toc_range(tmin, tmax)
+    stamp = gps_dt.strftime("%Y-%m-%d %H:%M:%S")
+    if flag == "-t":
+        if not (tmin <= gps_dt <= tmax):
+            return (
+                False,
+                f"⚠ GPS 时间 {stamp} 超出星历 TOC 覆盖范围 {rng}，-t 会启动失败；"
+                "请改用 -T 模式或更换星历文件。",
+            )
+        if not any(abs((gps_dt - toc).total_seconds()) < 3600.0 for toc in meta.tocs):
+            return (
+                False,
+                f"⚠ GPS 时间 {stamp} 前后 1 小时内没有星历记录（LimeGPS 要求 TOC 与起始时间"
+                "相差小于 1 小时），-t 会启动失败；请改用 -T 模式或更换星历文件。",
+            )
+        return True, f"✓ GPS 时间在星历 TOC 覆盖范围 {rng} 内，-t 可用。"
+
+    # -T：LimeGPS 把 TOC/TOE 整体平移到 floor(g0.sec/7200)*7200 附近
+    sec = int((gps_dt - GPS_EPOCH).total_seconds())
+    aligned = GPS_EPOCH + timedelta(seconds=sec // 7200 * 7200)
+    offset = (gps_dt - aligned).total_seconds()
+    if any(
+        abs(offset - (toc - tmin).total_seconds()) < 3600.0 for toc in meta.tocs
+    ):
+        return (
+            True,
+            f"星历 TOC 覆盖 {rng}；-T 会把 TOC/TOE 整体平移到起始时刻"
+            f"（基准对齐 GPS {aligned:%H:%M}），任意时间均可运行。",
+        )
+    return (
+        False,
+        "⚠ 当前星历经 -T 平移后，起始时刻前后 1 小时内没有星历记录，无法运行；"
+        "请更换星历文件或改用 -t。",
+    )
+
+
 def build_command(
     prog: str,
     eph: str,
@@ -92,6 +351,7 @@ def build_command(
     hgt_text: str,
     gain_text: str,
     duration_text: str = "",
+    time_args: list[str] | None = None,
 ) -> tuple[list[str], str]:
     """校验输入并返回 (argv, 可读命令)。失败时抛出 InputError。"""
     # 1. 程序路径
@@ -161,6 +421,9 @@ def build_command(
         "-a",
         format_number(gain, 4),
     ]
+
+    if time_args:
+        argv += list(time_args)
 
     if duration_text.strip():
         duration = _parse_float(duration_text, "仿真时长")
@@ -521,7 +784,14 @@ class LimeGpsApp(tk.Tk):
         self.hgt_var = tk.StringVar(value=cfg["hgt"])
         self.gain_var = tk.StringVar(value=cfg["gain"])
         self.duration_var = tk.StringVar(value=cfg["duration"])
+        time_mode = cfg.get("time_mode", "T")
+        self.time_mode = tk.StringVar(value=time_mode if time_mode in TIME_MODES else "T")
+        self.time_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         self.status_var = tk.StringVar(value="就绪")
+        if system_is_dark():
+            self._color_ok, self._color_neutral, self._color_warn = "", "#9ca3af", "#f87171"
+        else:
+            self._color_ok, self._color_neutral, self._color_warn = "", "#4b5563", "#b91c1c"
 
         self._build_ui()
         self._bind_traces()
@@ -555,6 +825,7 @@ class LimeGpsApp(tk.Tk):
             "hgt": self.hgt_var.get().strip(),
             "gain": self.gain_var.get().strip(),
             "duration": self.duration_var.get().strip(),
+            "time_mode": self.time_mode.get(),
         }
         try:
             CONFIG_PATH.write_text(
@@ -570,13 +841,13 @@ class LimeGpsApp(tk.Tk):
 
         # 标题
         header = ttk.Frame(main)
-        header.pack(fill="x", pady=(0, 6))
+        header.pack(fill="x", pady=(0, 4))
         ttk.Label(
-            header, text="LimeGPS 信号模拟控制台", font=("Helvetica", 18, "bold")
+            header, text="LimeGPS 信号模拟控制台", font=("Helvetica", 16, "bold")
         ).pack(anchor="w")
         ttk.Label(
             header,
-            text="选择程序与星历文件，填写静态坐标后启动实时 GPS 信号模拟。",
+            text="选择程序与星历文件，填写静态坐标与起始时间后启动实时 GPS 信号模拟。",
             font=("Helvetica", 11),
         ).pack(anchor="w", pady=(1, 0))
 
@@ -589,8 +860,8 @@ class LimeGpsApp(tk.Tk):
         self._build_log_section(main)
 
     def _section(self, parent: tk.Misc, title: str) -> ttk.LabelFrame:
-        frame = ttk.LabelFrame(parent, text=title, padding=(12, 4, 12, 7))
-        frame.pack(fill="x", pady=(0, 6))
+        frame = ttk.LabelFrame(parent, text=title, padding=(12, 3, 12, 5))
+        frame.pack(fill="x", pady=(0, 4))
         return frame
 
     def _build_program_section(self, parent: tk.Misc) -> None:
@@ -649,8 +920,8 @@ class LimeGpsApp(tk.Tk):
         sec = self._section(parent, " 3 · 静态坐标（-l 纬度,经度,海拔） ")
         sec.columnconfigure(1, weight=1)
 
-        ttk.Label(sec, text="纬度（度）").grid(row=0, column=0, sticky="w", padx=(0, 10), pady=2)
-        ttk.Entry(sec, textvariable=self.lat_var, width=18).grid(row=0, column=1, sticky="ew", pady=2)
+        ttk.Label(sec, text="纬度（度）").grid(row=0, column=0, sticky="w", padx=(0, 10), pady=1)
+        ttk.Entry(sec, textvariable=self.lat_var, width=18).grid(row=0, column=1, sticky="ew", pady=1)
         lat_dir = ttk.Frame(sec)
         lat_dir.grid(row=0, column=2, sticky="w", padx=(14, 0))
         ttk.Radiobutton(lat_dir, text="北纬 N", variable=self.lat_hemi, value="N").pack(side="left")
@@ -658,8 +929,8 @@ class LimeGpsApp(tk.Tk):
             side="left", padx=(14, 0)
         )
 
-        ttk.Label(sec, text="经度（度）").grid(row=1, column=0, sticky="w", padx=(0, 10), pady=2)
-        ttk.Entry(sec, textvariable=self.lon_var, width=18).grid(row=1, column=1, sticky="ew", pady=2)
+        ttk.Label(sec, text="经度（度）").grid(row=1, column=0, sticky="w", padx=(0, 10), pady=1)
+        ttk.Entry(sec, textvariable=self.lon_var, width=18).grid(row=1, column=1, sticky="ew", pady=1)
         lon_dir = ttk.Frame(sec)
         lon_dir.grid(row=1, column=2, sticky="w", padx=(14, 0))
         ttk.Radiobutton(lon_dir, text="东经 E", variable=self.lon_hemi, value="E").pack(side="left")
@@ -667,8 +938,8 @@ class LimeGpsApp(tk.Tk):
             side="left", padx=(14, 0)
         )
 
-        ttk.Label(sec, text="海拔（米）").grid(row=2, column=0, sticky="w", padx=(0, 10), pady=2)
-        ttk.Entry(sec, textvariable=self.hgt_var, width=18).grid(row=2, column=1, sticky="ew", pady=2)
+        ttk.Label(sec, text="海拔（米）").grid(row=2, column=0, sticky="w", padx=(0, 10), pady=1)
+        ttk.Entry(sec, textvariable=self.hgt_var, width=18).grid(row=2, column=1, sticky="ew", pady=1)
         ttk.Button(sec, text="地图选点…", width=11, command=self._open_map).grid(
             row=2, column=2, sticky="w", padx=(14, 0), pady=2
         )
@@ -677,18 +948,65 @@ class LimeGpsApp(tk.Tk):
         self.coord_hint.grid(row=3, column=0, columnspan=3, sticky="w", pady=(3, 0))
 
     def _build_options_section(self, parent: tk.Misc) -> None:
-        sec = self._section(parent, " 4 · 可选参数 ")
+        sec = self._section(parent, " 4 · 起始时间与可选参数 ")
         sec.columnconfigure(4, weight=1)
 
-        ttk.Label(sec, text="射频增益 -a").grid(row=0, column=0, sticky="w", padx=(0, 8))
-        ttk.Entry(sec, textvariable=self.gain_var, width=8).grid(row=0, column=1, sticky="w")
-        ttk.Label(sec, text="时长 -d（秒）").grid(row=0, column=2, sticky="w", padx=(22, 8))
-        ttk.Entry(sec, textvariable=self.duration_var, width=8).grid(row=0, column=3, sticky="w")
+        # 第 0 行：本地时间输入 + 读取按钮 + 系统时区
+        ttk.Label(sec, text="本地时间").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=1)
+        ttk.Entry(sec, textvariable=self.time_var, width=21, font=("Menlo", 12)).grid(
+            row=0, column=1, sticky="w", pady=2
+        )
+        ttk.Button(sec, text="读取本地时间", width=13, command=self._read_local_time).grid(
+            row=0, column=2, sticky="w", padx=(8, 0), pady=2
+        )
+        self.tz_label = ttk.Label(sec, text="", font=("Helvetica", 11))
+        self.tz_label.grid(row=0, column=3, columnspan=2, sticky="w", padx=(12, 0), pady=1)
+
+        # 第 1 行：时间参数模式
+        modes = ttk.Frame(sec)
+        modes.grid(row=1, column=0, columnspan=5, sticky="w", pady=(5, 0))
+        ttk.Radiobutton(
+            modes,
+            text="改写星历对齐 -T（默认，任意时间）",
+            variable=self.time_mode,
+            value="T",
+            command=self._refresh_preview,
+        ).pack(side="left")
+        ttk.Radiobutton(
+            modes,
+            text="严格星历时间 -t",
+            variable=self.time_mode,
+            value="t",
+            command=self._refresh_preview,
+        ).pack(side="left", padx=(18, 0))
+        ttk.Radiobutton(
+            modes,
+            text="不指定（星历最早时刻）",
+            variable=self.time_mode,
+            value="off",
+            command=self._refresh_preview,
+        ).pack(side="left", padx=(18, 0))
+
+        # 第 2 行：换算链与可用性说明
+        self.time_hint = ttk.Label(
+            sec, text="", font=("Helvetica", 11), wraplength=740, justify="left"
+        )
+        self.time_hint.grid(row=2, column=0, columnspan=5, sticky="w", pady=(4, 0))
+
+        # 第 3 行：增益 / 时长
+        ttk.Label(sec, text="射频增益 -a").grid(row=3, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
+        ttk.Entry(sec, textvariable=self.gain_var, width=7).grid(
+            row=3, column=1, sticky="w", pady=(6, 0)
+        )
+        ttk.Label(sec, text="时长 -d（秒）").grid(row=3, column=2, sticky="w", padx=(22, 8), pady=(6, 0))
+        ttk.Entry(sec, textvariable=self.duration_var, width=7).grid(
+            row=3, column=3, sticky="w", pady=(6, 0)
+        )
         ttk.Label(
             sec,
-            text=f"增益 0.0–1.0；时长留空使用默认值，最长 {MAX_DURATION_SEC} 秒",
+            text=f"增益 0.0–1.0；时长留空用默认，最长 {MAX_DURATION_SEC} 秒",
             font=("Helvetica", 11),
-        ).grid(row=0, column=4, sticky="w", padx=(12, 0))
+        ).grid(row=3, column=4, sticky="w", padx=(12, 0), pady=(6, 0))
 
     def _build_preview_section(self, parent: tk.Misc) -> None:
         sec = self._section(parent, " 命令预览 ")
@@ -710,28 +1028,22 @@ class LimeGpsApp(tk.Tk):
 
     def _build_actions(self, parent: tk.Misc) -> None:
         bar = ttk.Frame(parent)
-        bar.pack(fill="x", pady=(0, 6))
+        bar.pack(fill="x", pady=(0, 4))
 
         self.start_btn = ttk.Button(bar, text="启动 LimeGPS", command=self._start)
         self.start_btn.pack(side="left")
         self.stop_btn = ttk.Button(bar, text="停止", command=self._stop, state="disabled")
         self.stop_btn.pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="清空日志", width=9, command=self._clear_log).pack(
+            side="left", padx=(16, 0)
+        )
 
         self.status_label = ttk.Label(bar, textvariable=self.status_var, font=("Helvetica", 12))
         self.status_label.pack(side="right")
 
     def _build_log_section(self, parent: tk.Misc) -> None:
-        sec = ttk.LabelFrame(parent, text=" 运行日志 ", padding=(12, 3, 12, 8))
+        sec = ttk.LabelFrame(parent, text=" 运行日志 ", padding=(12, 3, 12, 6))
         sec.pack(fill="both", expand=True)
-
-        top = ttk.Frame(sec)
-        top.pack(fill="x", pady=(0, 3))
-        ttk.Label(
-            top,
-            text="实时输出 LimeGPS 的标准输出与错误信息",
-            font=("Helvetica", 11),
-        ).pack(side="left")
-        ttk.Button(top, text="清空日志", width=9, command=self._clear_log).pack(side="right")
 
         body = ttk.Frame(sec)
         body.pack(fill="both", expand=True)
@@ -740,7 +1052,7 @@ class LimeGpsApp(tk.Tk):
 
         self.log_text = tk.Text(
             body,
-            height=6,
+            height=3,
             wrap="word",
             font=("Menlo", 11),
             relief="flat",
@@ -771,6 +1083,7 @@ class LimeGpsApp(tk.Tk):
             self.hgt_var,
             self.gain_var,
             self.duration_var,
+            self.time_var,
         )
         for var in watched:
             var.trace_add("write", lambda *_: self._refresh_preview())
@@ -860,10 +1173,100 @@ class LimeGpsApp(tk.Tk):
         self.preview_text.insert("1.0", text)
         self.preview_text.configure(state="disabled")
 
+    def _evaluate_time(self) -> dict:
+        """解析时间设置并换算为 GPS 时间，返回换算上下文；输入不合法时抛出 InputError。"""
+        _tz, zone_name = local_zone()
+        mode = self.time_mode.get()
+        nav_path = self.eph_var.get().strip()
+        meta = read_nav_meta(nav_path) if nav_path else None
+        leap = meta.leap_seconds if meta is not None else DEFAULT_LEAP_SECONDS
+        if mode == "off":
+            return {
+                "mode": mode,
+                "meta": meta,
+                "leap": leap,
+                "ok": True,
+                "detail": "",
+                "short": "",
+            }
+        tz, zone_name = local_zone()
+        local_dt = parse_local_time(self.time_var.get())
+        utc_dt, gps_dt = local_to_gps(local_dt, tz, leap)
+        ok, detail = check_gps_time(meta, gps_dt, "-" + mode)
+        return {
+            "mode": mode,
+            "meta": meta,
+            "leap": leap,
+            "local": local_dt,
+            "utc": utc_dt,
+            "gps": gps_dt,
+            "offset": zone_offset_label(local_dt, tz),
+            "zone": zone_name,
+            "ok": ok,
+            "detail": detail,
+            "short": detail.lstrip("⚠ ").strip() if not ok else "",
+        }
+
+    def _update_time_hints(self) -> None:
+        tz, zone_name = local_zone()
+        now = datetime.now()
+        self.tz_label.configure(
+            text=f"系统时区 {zone_offset_label(now, tz)} · {zone_name}"
+        )
+        try:
+            info = self._evaluate_time()
+        except InputError as exc:
+            self.time_hint.configure(text=f"⚠ {exc}", foreground=self._color_warn)
+            return
+        if info["mode"] == "off":
+            meta = info["meta"]
+            extra = ""
+            if meta is not None and meta.tocs:
+                extra = f"，覆盖 {_format_toc_range(meta.tocs[0], meta.tocs[-1])}"
+            self.time_hint.configure(
+                text=f"未启用自定义时间：不传递 -t / -T，LimeGPS 从星历最早 TOC 开始仿真{extra}。",
+                foreground=self._color_neutral,
+            )
+            return
+        gps_dt = info["gps"]
+        flag = "-" + info["mode"]
+        conv = (
+            f"换算：本地 {info['local']:%Y-%m-%d %H:%M:%S}（{info['offset']}）"
+            f" → UTC {info['utc']:%Y-%m-%d %H:%M:%S}"
+            f" → GPS {gps_dt:%Y-%m-%d %H:%M:%S}（+{info['leap']} 秒闰秒）"
+            f" → {flag} {gps_dt:%Y/%m/%d,%H:%M:%S}"
+        )
+        detail = info["detail"]
+        self.time_hint.configure(
+            text=f"{conv}\n{detail}" if detail else conv,
+            foreground=self._color_ok if info["ok"] else self._color_warn,
+        )
+
+    def _resolve_time_args(self) -> list[str]:
+        """返回追加到 LimeGPS 命令的起始时间参数；未启用或非法时返回空列表/抛 InputError。"""
+        mode = self.time_mode.get()
+        if mode == "off":
+            return []
+        info = self._evaluate_time()
+        if not info["ok"]:
+            raise InputError(info["short"] or "起始时间不可用。")
+        return ["-" + mode, info["gps"].strftime("%Y/%m/%d,%H:%M:%S")]
+
+    def _read_local_time(self) -> None:
+        now = datetime.now()
+        tz, zone_name = local_zone()
+        self.time_var.set(now.strftime("%Y-%m-%d %H:%M:%S"))
+        self._refresh_preview()
+        self.status_var.set(
+            f"已读取本地时间 {now:%H:%M:%S}（{zone_offset_label(now, tz)} · {zone_name}）"
+        )
+
     def _refresh_preview(self) -> None:
         self._update_prog_hint()
         self._update_coord_hint()
+        self._update_time_hints()
         try:
+            time_args = self._resolve_time_args()
             _argv, display = build_command(
                 self.prog_var.get(),
                 self.eph_var.get(),
@@ -874,6 +1277,7 @@ class LimeGpsApp(tk.Tk):
                 self.hgt_var.get(),
                 self.gain_var.get(),
                 self.duration_var.get(),
+                time_args,
             )
         except InputError as exc:
             self._set_preview(f"⚠ 未就绪：{exc}")
@@ -1055,6 +1459,7 @@ class LimeGpsApp(tk.Tk):
         if self.proc is not None and self.proc.poll() is None:
             return
         try:
+            time_args = self._resolve_time_args()
             argv, display = build_command(
                 self.prog_var.get(),
                 self.eph_var.get(),
@@ -1065,6 +1470,7 @@ class LimeGpsApp(tk.Tk):
                 self.hgt_var.get(),
                 self.gain_var.get(),
                 self.duration_var.get(),
+                time_args,
             )
         except InputError as exc:
             self.status_var.set("参数有误，未启动")
